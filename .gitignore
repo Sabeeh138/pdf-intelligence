@@ -1,0 +1,51 @@
+# Credentials and machine-local settings
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python, local tools, and model downloads
+.venv/
+venv/
+.tools/
+.cache/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+*.safetensors
+*.gguf
+*.onnx
+*.pt
+*.pth
+*.bin
+*.pickle
+*.pkl
+
+# Private documents, databases, exports, and logs
+/.pdf-intelligence/
+/data/
+/temp/
+/uploads/
+/chroma_db*/
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.mp3
+*.wav
+*.log
+*.pdf
+!/examples/*.pdf
+
+# Earlier prototypes and local audit notes
+/app[0-9]*.py
+/app-legacy.py
+/main.py
+/priority.txt
+/furtherimprovements.txt
+/RELEASE_PLAN.md
+
+# Streamlit secrets
+/.streamlit/secrets.toml
