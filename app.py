@@ -1,34 +1,27 @@
+import logging
 import time
+from collections import Counter
 from hashlib import sha256
-from pathlib import Path
 
 import httpx
 import pymupdf
 import streamlit as st
 from chromadb.config import Settings as ChromaSettings
+from filelock import Timeout
 from langchain_chroma import Chroma
 from langchain_classic.chains.combine_documents import create_stuff_documents_chain
 from langchain_classic.chains.retrieval import create_retrieval_chain
-from langchain_community.chat_message_histories import StreamlitChatMessageHistory
-from langchain_community.document_loaders import PyPDFLoader
 from langchain_core.embeddings import Embeddings
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
-from langchain_core.runnables.history import RunnableWithMessageHistory
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_ollama import ChatOllama
-from langchain_text_splitters import RecursiveCharacterTextSplitter
 from ollama import ResponseError
 
+from document_library import DocumentLibrary, LibraryError
 from settings import Settings
 
-
-def extract_toc(file_path):
-    """Extract the PDF's bookmark outline."""
-    with pymupdf.open(file_path) as doc:
-        toc = doc.get_toc()
-    if not toc:
-        return "No bookmarks found in this PDF."
-    return "\n".join(f"{'  ' * (level - 1)}- {title} (p. {page})" for level, title, page in toc)
+logger = logging.getLogger(__name__)
 
 
 def render_page_as_image(file_path, page_number):
@@ -45,8 +38,7 @@ def make_llm(settings, **options):
     )
 
 
-def generate_summary(docs, settings):
-    text = "\n\n".join(doc.page_content for doc in docs[:3])[:4000]
+def generate_summary(text, settings):
     prompt = ChatPromptTemplate.from_template(
         "Summarize the following opening pages in three concise bullet points.\n\n{document_text}"
     )
@@ -81,20 +73,17 @@ def get_reranker(model_name):
 
 
 @st.cache_resource
-def get_vectorstore(data_dir, embedding_model):
-    # Embeddings from different models cannot be compared in the same index.
+def get_library(data_dir, embedding_model):
     model_key = sha256(embedding_model.encode()).hexdigest()[:16]
-    return Chroma(
-        persist_directory=str(data_dir / "chroma" / model_key),
+    root = data_dir / "libraries" / model_key
+    vectorstore = Chroma(
+        persist_directory=str(root / "chroma"),
         embedding_function=LazyEmbeddings(embedding_model),
         client_settings=ChromaSettings(anonymized_telemetry=False),
     )
-
-
-def pdf_path(data_dir: Path, filename: str) -> Path:
-    # Use the supplied name as a display label, never directly as a disk path.
-    storage_name = sha256(filename.encode()).hexdigest() + ".pdf"
-    return data_dir / "uploads" / storage_name
+    library = DocumentLibrary(root, vectorstore)
+    library.recover_pending()
+    return library
 
 
 @st.cache_data(ttl=10, show_spinner=False)
@@ -112,19 +101,6 @@ def check_ollama(url, model):
     return "ready" if model_name in names else "missing_model"
 
 
-def get_available_sources():
-    try:
-        metadatas = vectorstore.get(include=["metadatas"]).get("metadatas") or []
-        return sorted({meta["source"] for meta in metadatas if meta and meta.get("source")})
-    except Exception as error:
-        st.warning(f"Could not read the document library. {error}")
-        return []
-
-
-def get_session_history():
-    return StreamlitChatMessageHistory(key="langchain_messages")
-
-
 st.set_page_config(page_title="PDF Intelligence", page_icon="📄", layout="wide")
 
 try:
@@ -133,13 +109,25 @@ except ValueError as error:
     st.error(f"Configuration error. {error}")
     st.stop()
 
-vectorstore = get_vectorstore(settings.data_dir, settings.embedding_model)
+library = get_library(settings.data_dir, settings.embedding_model)
+documents = {document.id: document for document in library.list_documents()}
 ollama_status = check_ollama(settings.ollama_url, settings.ollama_model)
 ollama_ready = ollama_status == "ready"
 
-st.session_state.setdefault("summaries", {})
-st.session_state.setdefault("tocs", {})
-st.session_state.setdefault("page_previews", {})
+st.session_state.setdefault("chat_turns", [])
+st.session_state.setdefault("upload_version", 0)
+st.session_state["selected_doc_ids"] = [
+    document_id for document_id in st.session_state.get("selected_doc_ids", []) if document_id in documents
+]
+if st.session_state.get("delete_doc_id") not in documents:
+    st.session_state.pop("delete_doc_id", None)
+
+filename_counts = Counter(document.filename for document in documents.values())
+
+
+def document_label(document_id):
+    filename = documents[document_id].filename
+    return f"{filename} ({document_id[:8]})" if filename_counts[filename] > 1 else filename
 
 
 # --- Custom CSS for Modern Sidebar and UI ---
@@ -295,128 +283,95 @@ st.markdown("""
     </style>
     """, unsafe_allow_html=True)
 
-# --- Sidebar Reorganization ---
 with st.sidebar:
-    st.markdown('<div class="sidebar-brand">🤖 PDF Intelligence</div>', unsafe_allow_html=True)
+    st.markdown('<div class="sidebar-brand">PDF Intelligence</div>', unsafe_allow_html=True)
+    settings_tab, library_tab, actions_tab = st.tabs(["Settings", "Library", "Actions"])
 
-    # Use tabs to group sidebar content logically
-    sb_tab1, sb_tab2, sb_tab3 = st.tabs(["⚙️ Settings", "📚 Library", "📥 Actions"])
+    with settings_tab:
+        temperature = st.slider("Temperature", 0.0, 1.0, 0.3, 0.05)
+        top_p = st.slider("Top-p", 0.0, 1.0, 0.9, 0.05)
+        max_tokens = st.slider("Max tokens", 64, 1024, 512, 32)
 
-    with sb_tab1:
-        st.subheader("Model Parameters")
-        temperature = st.slider(
-            "Temperature",
-            min_value=0.0,
-            max_value=1.0,
-            value=0.3,
-            step=0.05,
-            help="Creativity: 0.0 is factual, 1.0 is creative."
-        )
+    with library_tab:
+        selection_mode = st.radio("Query mode", ["All documents", "Selected documents"])
+        selected_ids = []
+        if selection_mode == "Selected documents" and documents:
+            selected_ids = st.multiselect(
+                "Select documents",
+                options=list(documents),
+                format_func=document_label,
+                key="selected_doc_ids",
+            )
 
-        top_p = st.slider(
-            "Top-p",
-            min_value=0.0,
-            max_value=1.0,
-            value=0.9,
-            step=0.05,
-            help="Nucleus sampling threshold."
-        )
+        st.subheader("Indexed documents")
+        if not documents:
+            st.info("Index a PDF to build your library.")
+        for document in documents.values():
+            with st.expander(document_label(document.id)):
+                st.caption(f"{document.page_count} page(s) · {document.chunk_count} passages")
+                if document.summary:
+                    st.caption("Summary of the opening pages")
+                    st.write(document.summary)
+                if document.bookmarks:
+                    st.write(document.bookmarks)
 
-        max_tokens = st.slider(
-            "Max tokens",
-            min_value=50,
-            max_value=1024,
-            value=512,
-            step=32,
-            help="Maximum length of response."
-        )
+        if library.pending_count():
+            st.warning("Some documents have pending changes. They are excluded from searches.")
+            if st.button("Retry cleanup", width="stretch"):
+                try:
+                    library.recover_pending()
+                except Timeout:
+                    st.warning("The library is busy. Try again after indexing completes.")
+                else:
+                    st.rerun()
 
-    with sb_tab2:
-        st.subheader("Active Documents")
-        available_sources = get_available_sources()
-
-        selection_mode = st.radio(
-            "Query Mode",
-            ["All Documents", "Selected Documents"],
-            index=0,
-            help="Search across all files or a specific subset."
-        )
-
-        selected_sources = []
-        if selection_mode == "Selected Documents":
-            if not available_sources:
-                st.warning("No documents found.")
-            else:
-                selected_sources = st.multiselect(
-                    "Select file(s):",
-                    available_sources,
-                    default=[available_sources[0]] if available_sources else []
-                )
-
-        st.divider()
-        st.subheader("Document Overview")
-        if st.session_state.tocs:
-            for filename, toc in st.session_state.tocs.items():
-                with st.expander(f"📄 {filename}"):
-                    if summary := st.session_state.summaries.get(filename):
-                        st.caption("Summary of the opening pages")
-                        st.write(summary)
-                    st.write(toc)
-        else:
-            st.info("Index a PDF to see its bookmarks.")
-
-    with sb_tab3:
-        st.subheader("Conversation Management")
-        if st.button("🗑️ Clear Conversation", width="stretch"):
-            if "langchain_messages" in st.session_state:
-                st.session_state.langchain_messages.clear()
-            st.success("Conversation cleared!")
+    with actions_tab:
+        st.subheader("Conversation")
+        if st.button("Clear conversation", width="stretch"):
+            st.session_state.chat_turns.clear()
             st.rerun()
 
-        st.divider()
-        st.subheader("Export History")
-        chat_history = get_session_history().messages
-        if chat_history:
-            # Markdown export
-            md_export = "# Chat History\n\n"
-            for msg in chat_history:
-                role = "AI" if msg.type == "ai" else "Human"
-                md_export += f"**{role}**: {msg.content}\n\n"
-
+        if st.session_state.chat_turns:
+            markdown_export = "# Chat history\n\n" + "\n\n".join(
+                f"**You**: {turn['question']}\n\n**Assistant**: {turn['answer']}"
+                for turn in st.session_state.chat_turns
+            )
             st.download_button(
-                label="📥 Download Markdown",
-                data=md_export,
+                "Download Markdown",
+                data=markdown_export,
                 file_name=f"chat_export_{int(time.time())}.md",
                 mime="text/markdown",
-                key="export_md",
                 width="stretch",
                 on_click="ignore",
             )
-        else:
-            st.info("No messages to export.")
 
-        st.divider()
-        st.subheader("Document Deletion")
-        if available_sources:
-            file_to_delete = st.selectbox("Select file to delete", available_sources, key="delete_select")
-            if st.button(f"❌ Delete {file_to_delete}", type="secondary", width="stretch"):
+        st.subheader("Document removal")
+        if documents:
+            delete_id = st.selectbox(
+                "Document to delete",
+                list(documents),
+                format_func=document_label,
+                key="delete_doc_id",
+            )
+            if st.button("Delete document", width="stretch"):
+                name = document_label(delete_id)
                 try:
-                    ids_to_delete = []
-                    results = vectorstore.get(where={"source": file_to_delete})
-                    if results and results.get("ids"):
-                        ids_to_delete = results["ids"]
-
-                    if ids_to_delete:
-                        vectorstore.delete(ids=ids_to_delete)
-                        st.session_state.summaries.pop(file_to_delete, None)
-                        st.session_state.tocs.pop(file_to_delete, None)
-                        st.session_state.page_previews.clear()
-                        st.success(f"Deleted {file_to_delete}.")
-                        st.rerun()
-                except Exception as e:
-                    st.error(f"Error: {e}")
+                    removed = library.delete(delete_id)
+                except LibraryError as error:
+                    st.session_state.library_messages = [("warning", f"{name}. {error}")]
+                except Timeout:
+                    st.session_state.library_messages = [("warning", "The library is busy. Try deleting again shortly.")]
+                except Exception:
+                    logger.exception("Unexpected library error while deleting a PDF")
+                    st.session_state.library_messages = [("warning", f"{name}. Deletion failed. Check the local logs.")]
+                else:
+                    if removed:
+                        st.session_state.library_messages = [("success", f"Deleted {name}.")]
+                st.session_state.upload_version += 1
+                st.rerun()
         else:
             st.info("No documents to manage.")
+
 
 st.title("Chat with your PDFs")
 
@@ -432,77 +387,78 @@ else:
 if not ollama_ready:
     st.button("Check Ollama again", on_click=check_ollama.clear)
 
-uploaded_files = st.file_uploader("Upload one or more PDFs", type=["pdf"], accept_multiple_files=True)
-if notice := st.session_state.pop("ingestion_notice", None):
-    count, messages = notice
-    if count:
-        st.success(f"Indexed {count} new PDF(s).")
-    for message in messages:
+for status, message in st.session_state.pop("library_messages", []):
+    if status == "success":
+        st.success(message)
+    else:
         st.warning(message)
+
+uploaded_files = st.file_uploader(
+    "Upload one or more PDFs",
+    type=["pdf"],
+    accept_multiple_files=True,
+    key=f"pdf_uploads_{st.session_state.upload_version}",
+)
 
 if st.button("Index PDFs", disabled=not uploaded_files):
     count = 0
     messages = []
-    source_names = set(available_sources)
-    splitter = RecursiveCharacterTextSplitter(chunk_size=700, chunk_overlap=150)
     with st.spinner("Indexing PDFs. The first run may download the embedding model."):
         for uploaded_file in uploaded_files:
             name = uploaded_file.name
-            if name in source_names:
-                messages.append(f"{name} is already indexed. Use a distinct filename for another PDF.")
-                continue
-
-            path = pdf_path(settings.data_dir, name)
             try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(uploaded_file.getbuffer())
-                documents = [doc for doc in PyPDFLoader(path).load() if doc.page_content.strip()]
-                if not documents:
-                    messages.append(f"{name} has no extractable text.")
-                    continue
-
-                for doc in documents:
-                    doc.metadata["source"] = name
-                toc = extract_toc(path)
-                vectorstore.add_documents(splitter.split_documents(documents))
-            except Exception as error:
-                messages.append(f"Could not index {name}. {error}")
+                result = library.index(name, uploaded_file.getvalue())
+            except LibraryError as error:
+                messages.append(("warning", f"{name}. {error}"))
+                continue
+            except Timeout:
+                messages.append(("warning", f"{name}. The library is busy. Try again shortly."))
+                continue
+            except Exception:
+                logger.exception("Unexpected library error while adding a PDF")
+                messages.append(("warning", f"{name}. Indexing failed. Check the local logs and try again."))
                 continue
 
-            source_names.add(name)
-            count += 1
-            st.session_state.tocs[name] = toc
-            if ollama_ready:
-                try:
-                    st.session_state.summaries[name] = generate_summary(documents, settings)
-                except (ConnectionError, httpx.HTTPError, ResponseError):
-                    messages.append(f"Ollama could not summarize {name}. Its text is indexed.")
+            if not result.added:
+                messages.append(("warning", f"{name} is already indexed as {result.document.filename}."))
+                continue
 
-    st.session_state.ingestion_notice = (count, messages)
+            count += 1
+            if ollama_ready and result.opening_text:
+                try:
+                    summary = generate_summary(result.opening_text, settings)
+                    if isinstance(summary, str) and summary.strip():
+                        library.store_summary(result.document.id, summary.strip())
+                except Exception:
+                    logger.exception("Could not store document summary")
+                    messages.append(("warning", f"Could not save a summary for {name}. Its text is indexed."))
+
+    if count:
+        messages.insert(0, ("success", f"Indexed {count} new PDF(s)."))
+    st.session_state.library_messages = messages
+    st.session_state.upload_version += 1
     st.rerun()
 
-selected_mode = selection_mode == "Selected Documents"
-scope_has_documents = bool(selected_sources if selected_mode else available_sources)
-active_filter = None
-if selected_mode and selected_sources:
-    active_filter = {"source": {"$in": selected_sources}}
-    st.info(f"Searching {len(selected_sources)} selected document(s).")
-elif selected_mode:
-    st.info("Select a document in the Library to ask a question.")
-elif not available_sources:
+scope = tuple(sorted(selected_ids if selection_mode == "Selected documents" else documents))
+if not documents:
     st.info("Upload and index a text-based PDF to start.")
+elif selection_mode == "Selected documents":
+    if scope:
+        st.info(f"Searching {len(scope)} selected document(s).")
+    else:
+        st.info("Select a document in the Library to ask a question.")
 else:
     st.info("Searching all indexed documents.")
 
 
-def create_retriever():
-    base_retriever = vectorstore.as_retriever(
+def create_retriever(document_ids):
+    base_retriever = library.vectorstore.as_retriever(
         search_type="mmr",
         search_kwargs={
             "k": 20 if settings.reranker_model else 4,
             "fetch_k": 30,
             "lambda_mult": 0.5,
-            "filter": active_filter,
+            "filter": {"document_id": {"$in": list(document_ids)}},
         },
     )
     if not settings.reranker_model:
@@ -516,107 +472,107 @@ def create_retriever():
     )
 
 
-system_prompt = (
-    "You are a helpful assistant answering questions based on the provided document(s).\n"
-    "Use only the retrieved context below to answer.\n"
-    "If the information isn't in the context, say so clearly — do not guess or make up answers.\n"
-    "Be concise, accurate, and use bullet points or numbering when it improves clarity.\n\n"
-    "{context}"
-)
-
 qa_prompt = ChatPromptTemplate.from_messages(
     [
-        ("system", system_prompt),
+        (
+            "system",
+            "Answer using only the retrieved document context. If the information is missing, "
+            "say so clearly. Be concise and use bullets when helpful.\n\n{context}",
+        ),
         MessagesPlaceholder("chat_history"),
         ("human", "{input}"),
     ]
 )
 
-def create_chat_chain():
-    llm = make_llm(settings, temperature=temperature, top_p=top_p, num_predict=max_tokens)
-    answer_chain = create_stuff_documents_chain(llm, qa_prompt)
-    retrieval_chain = create_retrieval_chain(create_retriever(), answer_chain)
-    return RunnableWithMessageHistory(
-        retrieval_chain,
-        get_session_history,
-        input_messages_key="input",
-        history_messages_key="chat_history",
-        output_messages_key="answer",
-    )
 
-# ─── Chat UI ───
-for message in get_session_history().messages:
-    with st.chat_message(message.type):
-        st.markdown(message.content)
+def render_sources(sources, turn_index):
+    if not sources:
+        return
 
-user_input = st.chat_input("Ask about the document(s)...", disabled=not (ollama_ready and scope_has_documents))
+    with st.expander("Retrieved sources"):
+        for index, source in enumerate(sources):
+            document_id = source["document_id"]
+            pdf_page = source["page"] + 1
+            if document_id not in documents or source["excerpt"] is None:
+                source["excerpt"] = None
+                st.caption(f"{source['filename']} · PDF page {pdf_page} · Document unavailable")
+                continue
 
+            label = document_label(document_id)
+            st.text(f"{label} · PDF page {pdf_page}")
+            st.text(source["excerpt"])
+            if st.toggle(f"Preview page {pdf_page}", key=f"preview_{turn_index}_{index}"):
+                try:
+                    image = render_page_as_image(library.pdf_path(document_id), source["page"])
+                except (OSError, RuntimeError, ValueError):
+                    st.warning("This PDF page is unavailable.")
+                else:
+                    st.image(image, caption=f"{label} · PDF page {pdf_page}")
+
+
+turns = st.session_state.chat_turns
+for turn_index, turn in enumerate(turns):
+    with st.chat_message("human"):
+        st.markdown(turn["question"])
+    with st.chat_message("ai"):
+        st.markdown(turn["answer"])
+        render_sources(turn["sources"], turn_index)
+
+user_input = st.chat_input("Ask about your PDFs", disabled=not (ollama_ready and scope))
 if user_input:
     with st.chat_message("human"):
         st.markdown(user_input)
 
     with st.chat_message("ai"):
-        # We'll collect sources during the stream to display them at the end
-        sources_container = []
-        start_time = time.time()
+        active_document_ids = {document.id for document in library.list_documents()}
+        if not set(scope).issubset(active_document_ids):
+            st.warning("The document library changed. Refresh the selection and ask again.")
+            st.stop()
 
-        # This generator function will yield tokens for st.write_stream
-        def get_stream():
-            response_generator = create_chat_chain().stream(
-                {"input": user_input},
-                config={"configurable": {"session_id": "multi_pdf"}}
-            )
+        # Prior answers may contain text from their document scope.
+        recent_turns = []
+        for turn in reversed(turns):
+            if turn["scope"] != scope:
+                break
+            recent_turns.append(turn)
+        chat_history = [
+            message
+            for turn in reversed(recent_turns)
+            for message in (HumanMessage(content=turn["question"]), AIMessage(content=turn["answer"]))
+        ]
+        llm = make_llm(settings, temperature=temperature, top_p=top_p, num_predict=max_tokens)
+        answer_chain = create_stuff_documents_chain(llm, qa_prompt)
+        retrieval_chain = create_retrieval_chain(create_retriever(scope), answer_chain)
+        retrieved = []
 
-            for chunk in response_generator:
-                # 'context' chunks contain the retrieved documents
-                if "context" in chunk:
-                    sources_container.extend(chunk["context"])
-
-                # 'answer' chunks contain the text tokens
+        def stream_answer():
+            for chunk in retrieval_chain.stream({"input": user_input, "chat_history": chat_history}):
+                retrieved.extend(chunk.get("context", []))
                 if "answer" in chunk:
                     yield chunk["answer"]
 
+        start_time = time.perf_counter()
         try:
             with st.spinner("Searching and generating..."):
-                st.write_stream(get_stream)
+                answer = st.write_stream(stream_answer)
         except (ConnectionError, httpx.HTTPError, ResponseError):
             check_ollama.clear()
             st.error("Ollama could not finish the answer. Check that Ollama and the configured model are running.")
             st.stop()
+        if not isinstance(answer, str) or not answer.strip():
+            st.warning("Ollama returned an empty answer. Try asking again.")
+            st.stop()
 
-        # Calculate generation time
-        end_time = time.time()
-        duration = end_time - start_time
-
-        # Display Usage Metrics as a small caption to avoid major UI changes
-        if sources_container:
-            st.caption(f"{len(sources_container)} retrieved passages · {duration:.2f}s elapsed")
-
-        # After streaming is complete, display the sources if any were found
-        if sources_container:
-            with st.expander("📄 Retrieved sources"):
-                for i, doc in enumerate(sources_container, 1):
-                    src = doc.metadata.get("source", "Unknown")
-                    page = doc.metadata.get("page", "?")
-                    preview = doc.page_content[:350].replace("\n", " ").strip() + "..."
-                    st.markdown(f"**{i}**  {src} — page {page}\n\n{preview}")
-
-                    # PDF Previewer
-                    # Unique key ensures buttons don't collide if same page is cited multiple times
-                    preview_key = f"preview_{src}_{page}_{i}"
-                    if st.button(f"🔍 Preview Page {page}", key=preview_key):
-                        file_path = pdf_path(settings.data_dir, src)
-                        if file_path.is_file():
-                            if preview_key not in st.session_state.page_previews:
-                                with st.spinner(f"Rendering page {page}..."):
-                                    try:
-                                        pg_num = int(page)
-                                        image_bytes = render_page_as_image(file_path, pg_num)
-                                        st.session_state.page_previews[preview_key] = image_bytes
-                                    except (ValueError, TypeError, RuntimeError):
-                                        st.error("Could not render the selected PDF page.")
-
-                            if preview_key in st.session_state.page_previews and st.session_state.page_previews[preview_key]:
-                                st.image(st.session_state.page_previews[preview_key], caption=f"Page {page} of {src}")
-                        else:
-                            st.error(f"Could not find file: {src}")
+        st.caption(f"{len(retrieved)} retrieved passages · {time.perf_counter() - start_time:.2f}s elapsed")
+        sources = []
+        for passage in retrieved:
+            document_id = passage.metadata["document_id"]
+            page = passage.metadata["page"]
+            sources.append({
+                "document_id": document_id,
+                "filename": document_label(document_id),
+                "page": page,
+                "excerpt": " ".join(passage.page_content.split())[:350],
+            })
+        turns.append({"question": user_input, "answer": answer, "sources": sources, "scope": scope})
+        render_sources(sources, len(turns) - 1)

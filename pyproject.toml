@@ -5,6 +5,7 @@ description = "Local PDF question answering with Streamlit, Chroma, and Ollama"
 requires-python = ">=3.11,<3.12"
 dependencies = [
     "chromadb>=1,<2",
+    "filelock>=4,<5",
     "httpx>=0.28,<1",
     "langchain-chroma>=1,<2",
     "langchain-classic>=1,<2",
@@ -15,7 +16,6 @@ dependencies = [
     "langchain-text-splitters>=1,<2",
     "ollama>=0.6,<1",
     "pymupdf>=1.27,<2",
-    "pypdf>=6,<7",
     "python-dotenv>=1,<2",
     "sentence-transformers>=5,<6",
     "streamlit>=1.57,<2",

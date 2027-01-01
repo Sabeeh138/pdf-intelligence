@@ -48,8 +48,16 @@ If the app reports that it cannot reach Ollama, start the server and click **Che
 
 ## Local data and project status
 
-The app binds Streamlit to `127.0.0.1` and uses a single-user local library. Uploads, extracted text, embeddings, and Chroma data stay in the ignored `.pdf-intelligence/` directory with the default configuration. If you put a custom data directory inside the repository, add it to your local Git excludes. For a full reset, stop Streamlit and remove the app data directory after backing up anything you want to retain.
+The app binds Streamlit to `127.0.0.1` and uses a single-user local library. Uploaded PDFs, the SQLite catalog, summaries, and Chroma data live in the ignored `.pdf-intelligence/libraries/` directory by default. Each embedding model has its own library. If you configure another data directory inside the repository, add it to your local Git excludes.
+
+Use text-based PDFs up to 50 MB per file. Uploading the same PDF bytes again reuses the existing library entry. Different PDFs with the same filename get separate entries, with short IDs in their labels. Corrupt, encrypted, empty, and image-only PDFs are reported individually while the rest of the batch can finish.
+
+Use **Actions → Document removal** to delete a PDF, its passages, bookmarks, and summary from the library. Its source cards in the current transcript show that the document is unavailable. Generated chat text remains available for Markdown export. Use **Clear conversation** to remove that transcript from the current session.
+
+The catalog uses a fresh layout. To bring back material indexed by an earlier prototype, re-upload the original PDFs or explicitly select saved copies from the earlier upload directory. For a full reset, stop Streamlit and remove the app data directory after backing up anything you want to retain.
 
 Chat and opening-page summaries use the same Ollama settings. Enabling remote Ollama permits that service to receive questions and document excerpts. Keep Ollama's cloud features disabled for local-only use. [Ollama FAQ](https://docs.ollama.com/faq)
 
-This milestone establishes the runnable local prototype. Complete document deletion, history-aware retrieval, and persistent citations and previews are planned for subsequent milestones. Use text-based PDFs and distinct filenames for now. Chat transcripts can be exported as Markdown.
+The library and its metadata persist across restarts. Chat turns and retrieved source cards last for the current browser session. History-aware question rewriting and inline answer citations are planned for the next milestone.
+
+Run the local storage regression tests with `uv run --locked python -m unittest discover -s tests`.
