@@ -9,16 +9,15 @@ import streamlit as st
 from chromadb.config import Settings as ChromaSettings
 from filelock import Timeout
 from langchain_chroma import Chroma
-from langchain_classic.chains.combine_documents import create_stuff_documents_chain
-from langchain_classic.chains.retrieval import create_retrieval_chain
 from langchain_core.embeddings import Embeddings
-from langchain_core.messages import AIMessage, HumanMessage
-from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langchain_core.prompts import ChatPromptTemplate
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_ollama import ChatOllama
 from ollama import ResponseError
 
+from chat_export import export_chat_markdown
 from document_library import DocumentLibrary, LibraryError
+from qa import link_citations, preview_answer, resolve_answer, retrieve_passages, source_anchor, standalone_question, stream_answer
 from settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -288,7 +287,7 @@ with st.sidebar:
     settings_tab, library_tab, actions_tab = st.tabs(["Settings", "Library", "Actions"])
 
     with settings_tab:
-        temperature = st.slider("Temperature", 0.0, 1.0, 0.3, 0.05)
+        temperature = st.slider("Temperature", 0.0, 1.0, 0.0, 0.05)
         top_p = st.slider("Top-p", 0.0, 1.0, 0.9, 0.05)
         max_tokens = st.slider("Max tokens", 64, 1024, 512, 32)
 
@@ -329,16 +328,14 @@ with st.sidebar:
         st.subheader("Conversation")
         if st.button("Clear conversation", width="stretch"):
             st.session_state.chat_turns.clear()
+            st.session_state["chat_start"] = 0
+            st.session_state.pop("pending_chat", None)
             st.rerun()
 
         if st.session_state.chat_turns:
-            markdown_export = "# Chat history\n\n" + "\n\n".join(
-                f"**You**: {turn['question']}\n\n**Assistant**: {turn['answer']}"
-                for turn in st.session_state.chat_turns
-            )
             st.download_button(
                 "Download Markdown",
-                data=markdown_export,
+                data=export_chat_markdown(st.session_state.chat_turns, documents.keys()),
                 file_name=f"chat_export_{int(time.time())}.md",
                 mime="text/markdown",
                 width="stretch",
@@ -472,107 +469,120 @@ def create_retriever(document_ids):
     )
 
 
-qa_prompt = ChatPromptTemplate.from_messages(
-    [
-        (
-            "system",
-            "Answer using only the retrieved document context. If the information is missing, "
-            "say so clearly. Be concise and use bullets when helpful.\n\n{context}",
-        ),
-        MessagesPlaceholder("chat_history"),
-        ("human", "{input}"),
-    ]
-)
-
-
 def render_sources(sources, turn_index):
     if not sources:
         return
 
-    with st.expander("Retrieved sources"):
-        for index, source in enumerate(sources):
-            document_id = source["document_id"]
-            pdf_page = source["page"] + 1
+    st.caption("Sources")
+    for index, source in enumerate(sources):
+        document_id = source["document_id"]
+        pdf_page = source["page"] + 1
+        label = source.get("label")
+        prefix = f"{label} · " if label else ""
+        if label:
+            st.html(f'<span id="{source_anchor(turn_index, label)}"></span>')
+
+        with st.container(border=True):
             if document_id not in documents or source["excerpt"] is None:
                 source["excerpt"] = None
-                st.caption(f"{source['filename']} · PDF page {pdf_page} · Document unavailable")
+                st.caption(f"{prefix}{source['filename']} · PDF page {pdf_page} · Document unavailable")
                 continue
 
-            label = document_label(document_id)
-            st.text(f"{label} · PDF page {pdf_page}")
+            filename = document_label(document_id)
+            st.text(f"{prefix}{filename} · PDF page {pdf_page}")
             st.text(source["excerpt"])
-            if st.toggle(f"Preview page {pdf_page}", key=f"preview_{turn_index}_{index}"):
+            if st.toggle(f"Preview PDF page {pdf_page}", key=f"preview_{turn_index}_{index}"):
                 try:
                     image = render_page_as_image(library.pdf_path(document_id), source["page"])
                 except (OSError, RuntimeError, ValueError):
                     st.warning("This PDF page is unavailable.")
                 else:
-                    st.image(image, caption=f"{label} · PDF page {pdf_page}")
+                    st.image(image, caption=f"{filename} · PDF page {pdf_page}")
 
 
 turns = st.session_state.chat_turns
+context_scope = (str(library.root), scope)
+if st.session_state.get("chat_scope") != context_scope:
+    st.session_state["chat_scope"] = context_scope
+    st.session_state["chat_start"] = len(turns)
+    st.session_state.pop("pending_chat", None)
+
 for turn_index, turn in enumerate(turns):
     with st.chat_message("human"):
         st.markdown(turn["question"])
     with st.chat_message("ai"):
-        st.markdown(turn["answer"])
+        st.markdown(link_citations(turn["answer"], turn["sources"], turn_index))
+        if turn.get("elapsed") is not None and turn["sources"]:
+            st.caption(f"Answered in {turn['elapsed']:.2f}s")
         render_sources(turn["sources"], turn_index)
 
-user_input = st.chat_input("Ask about your PDFs", disabled=not (ollama_ready and scope))
-if user_input:
+can_ask = bool(ollama_ready and scope)
+pending = st.session_state.get("pending_chat")
+retry = False
+if pending:
+    st.warning(pending["message"])
+    retry = st.button("Retry question", disabled=not can_ask)
+
+question = st.chat_input("Ask about your PDFs", disabled=not can_ask)
+if retry:
+    question = pending["question"]
+
+if question and can_ask:
+    active_document_ids = {document.id for document in library.list_documents()}
+    if not set(scope).issubset(active_document_ids):
+        st.rerun()
+
+    st.session_state["pending_chat"] = {
+        "question": question,
+        "message": "The previous answer did not finish. You can retry your question.",
+    }
     with st.chat_message("human"):
-        st.markdown(user_input)
+        st.markdown(question)
 
     with st.chat_message("ai"):
-        active_document_ids = {document.id for document in library.list_documents()}
-        if not set(scope).issubset(active_document_ids):
-            st.warning("The document library changed. Refresh the selection and ask again.")
-            st.stop()
-
-        # Prior answers may contain text from their document scope.
-        recent_turns = []
-        for turn in reversed(turns):
-            if turn["scope"] != scope:
-                break
-            recent_turns.append(turn)
-        chat_history = [
-            message
-            for turn in reversed(recent_turns)
-            for message in (HumanMessage(content=turn["question"]), AIMessage(content=turn["answer"]))
-        ]
-        llm = make_llm(settings, temperature=temperature, top_p=top_p, num_predict=max_tokens)
-        answer_chain = create_stuff_documents_chain(llm, qa_prompt)
-        retrieval_chain = create_retrieval_chain(create_retriever(scope), answer_chain)
-        retrieved = []
-
-        def stream_answer():
-            for chunk in retrieval_chain.stream({"input": user_input, "chat_history": chat_history}):
-                retrieved.extend(chunk.get("context", []))
-                if "answer" in chunk:
-                    yield chunk["answer"]
-
         start_time = time.perf_counter()
+        structured = not settings.ollama_model.lower().endswith((":cloud", "-cloud"))
         try:
-            with st.spinner("Searching and generating..."):
-                answer = st.write_stream(stream_answer)
+            with st.spinner("Finding relevant PDF pages..."):
+                history = turns[st.session_state["chat_start"]:]
+                search_question = question
+                if history:
+                    rewrite_model = make_llm(settings, temperature=0, num_predict=128)
+                    search_question = standalone_question(question, history, rewrite_model)
+                filenames = {document_id: document_label(document_id) for document_id in scope}
+                passages = retrieve_passages(create_retriever(scope), search_question, filenames)
+
+            draft = ""
+            if passages:
+                answer_model = make_llm(settings, temperature=temperature, top_p=top_p, num_predict=max_tokens)
+                answer_placeholder = st.empty()
+                previous_preview = ""
+                with st.spinner("Writing a cited answer..."):
+                    for text in stream_answer(answer_model, search_question, passages, structured=structured):
+                        draft += text
+                        preview = preview_answer(draft, structured=structured)
+                        if preview and preview != previous_preview:
+                            answer_placeholder.markdown(preview)
+                            previous_preview = preview
         except (ConnectionError, httpx.HTTPError, ResponseError):
             check_ollama.clear()
-            st.error("Ollama could not finish the answer. Check that Ollama and the configured model are running.")
-            st.stop()
-        if not isinstance(answer, str) or not answer.strip():
-            st.warning("Ollama returned an empty answer. Try asking again.")
-            st.stop()
+            st.session_state.pending_chat["message"] = "Ollama could not finish the answer. Check the local model."
+            st.rerun()
+        except Exception:
+            logger.exception("Could not complete the document question")
+            st.session_state.pending_chat["message"] = "Could not complete the document search. Check the local logs."
+            st.rerun()
 
-        st.caption(f"{len(retrieved)} retrieved passages · {time.perf_counter() - start_time:.2f}s elapsed")
-        sources = []
-        for passage in retrieved:
-            document_id = passage.metadata["document_id"]
-            page = passage.metadata["page"]
-            sources.append({
-                "document_id": document_id,
-                "filename": document_label(document_id),
-                "page": page,
-                "excerpt": " ".join(passage.page_content.split())[:350],
-            })
-        turns.append({"question": user_input, "answer": answer, "sources": sources, "scope": scope})
-        render_sources(sources, len(turns) - 1)
+        if passages and not draft.strip():
+            st.session_state.pending_chat["message"] = "Ollama returned an empty answer. You can retry."
+            st.rerun()
+
+        answer, sources = resolve_answer(draft, passages, structured=structured)
+        turns.append({
+            "question": question,
+            "answer": answer,
+            "sources": sources,
+            "elapsed": time.perf_counter() - start_time,
+        })
+        st.session_state.pop("pending_chat", None)
+        st.rerun()
