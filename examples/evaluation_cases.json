@@ -1,0 +1,103 @@
+[
+  {
+    "id": "cedar-initial",
+    "scope": ["cedar-permit.pdf"],
+    "question": "How many days is the initial garden permit valid?",
+    "expected": [{"pdf": "cedar-permit.pdf", "page": 1, "pattern": "\\b30\\s+(?:calendar\\s+)?days\\b"}]
+  },
+  {
+    "id": "birch-initial",
+    "scope": ["birch-permit.pdf"],
+    "question": "How many days is the initial garden permit valid?",
+    "expected": [{"pdf": "birch-permit.pdf", "page": 1, "pattern": "\\b120\\s+(?:calendar\\s+)?days\\b"}]
+  },
+  {
+    "id": "cedar-renewal-followup",
+    "scope": ["cedar-permit.pdf"],
+    "history": [{
+      "question": "How many days is the initial garden permit valid?",
+      "answer": "The initial garden permit is valid for 30 calendar days."
+    }],
+    "question": "What about renewals?",
+    "expected": [{"pdf": "cedar-permit.pdf", "page": 2, "pattern": "\\b45\\s+(?:calendar\\s+)?days\\b"}]
+  },
+  {
+    "id": "birch-renewal-followup",
+    "scope": ["birch-permit.pdf"],
+    "history": [{
+      "question": "How many days is the initial garden permit valid?",
+      "answer": "The initial garden permit is valid for 120 calendar days."
+    }],
+    "question": "What about renewals?",
+    "expected": [{"pdf": "birch-permit.pdf", "page": 2, "pattern": "\\b90\\s+(?:calendar\\s+)?days\\b"}]
+  },
+  {
+    "id": "cedar-renewal-fee",
+    "scope": ["cedar-permit.pdf"],
+    "question": "What is the Cedar garden permit renewal fee?",
+    "expected": [{"pdf": "cedar-permit.pdf", "page": 2, "pattern": "\\$\\s*6\\b|\\b(?:6|six)\\s+dollars\\b"}]
+  },
+  {
+    "id": "birch-renewal-deadline",
+    "scope": ["birch-permit.pdf"],
+    "question": "How many days before the current permit expires must I submit a Birch renewal request?",
+    "expected": [{"pdf": "birch-permit.pdf", "page": 2, "pattern": "\\b14\\s+(?:calendar\\s+)?days\\b"}]
+  },
+  {
+    "id": "compare-renewals",
+    "scope": ["cedar-permit.pdf", "birch-permit.pdf"],
+    "question": "Compare the garden permit renewal durations in Cedar and Birch. Name each policy.",
+    "expected": [
+      {"pdf": "cedar-permit.pdf", "page": 2, "pattern": "\\b45\\s+(?:calendar\\s+)?days\\b"},
+      {"pdf": "birch-permit.pdf", "page": 2, "pattern": "\\b90\\s+(?:calendar\\s+)?days\\b"}
+    ]
+  },
+  {
+    "id": "compare-initial-terms",
+    "scope": ["cedar-permit.pdf", "birch-permit.pdf"],
+    "question": "How long is an initial garden permit valid in Cedar and in Birch?",
+    "expected": [
+      {"pdf": "cedar-permit.pdf", "page": 1, "pattern": "\\b30\\s+(?:calendar\\s+)?days\\b"},
+      {"pdf": "birch-permit.pdf", "page": 1, "pattern": "\\b120\\s+(?:calendar\\s+)?days\\b"}
+    ]
+  },
+  {
+    "id": "shared-residency",
+    "scope": ["cedar-permit.pdf", "birch-permit.pdf"],
+    "question": "What proof do both policies require for an initial garden permit application?",
+    "expected": [
+      {"pdf": "cedar-permit.pdf", "page": 1, "pattern": "\\b(?:proof|evidence) of residen(?:cy|ce)\\b"},
+      {"pdf": "birch-permit.pdf", "page": 1, "pattern": "\\b(?:proof|evidence) of residen(?:cy|ce)\\b"}
+    ]
+  },
+  {
+    "id": "cedar-application-code",
+    "scope": ["cedar-permit.pdf"],
+    "question": "What exact application code is used for an initial Cedar permit?",
+    "expected": [{"pdf": "cedar-permit.pdf", "page": 1, "pattern": "\\bCGP-1042\\b"}]
+  },
+  {
+    "id": "cedar-renewal-record-code",
+    "scope": ["cedar-permit.pdf", "birch-permit.pdf"],
+    "question": "What is the exact Cedar renewal record code for requesting a printed record?",
+    "expected": [{"pdf": "cedar-permit.pdf", "page": 3, "pattern": "\\bCGP-RN-045\\b"}]
+  },
+  {
+    "id": "find-birch-by-code",
+    "scope": ["cedar-permit.pdf", "birch-permit.pdf"],
+    "question": "Which policy uses renewal record code BGP-RN-090?",
+    "expected": [{"pdf": "birch-permit.pdf", "page": 3, "pattern": "\\bBirch\\b"}]
+  },
+  {
+    "id": "missing-email",
+    "scope": ["cedar-permit.pdf"],
+    "question": "What is the email address of the Cedar permit office?",
+    "expected": []
+  },
+  {
+    "id": "missing-refund",
+    "scope": ["cedar-permit.pdf", "birch-permit.pdf"],
+    "question": "What is the refund policy if I cancel a garden permit?",
+    "expected": []
+  }
+]

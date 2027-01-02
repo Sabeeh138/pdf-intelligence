@@ -27,13 +27,25 @@ ollama pull qwen2.5:1.5b
 uv run --locked streamlit run app.py
 ```
 
-Open [the local app](http://127.0.0.1:8501), choose one or more PDFs, and click **Index PDFs**. The first indexing operation downloads the embedding model.
+Open [the local app](http://127.0.0.1:8501). In the Library sidebar, choose one or more PDFs and click **Index PDFs**. The first indexing operation downloads the embedding model. Use **Search in** to switch between all indexed PDFs and only the PDFs you select.
 
 Ask a question in chat, then follow up naturally. For example, after asking how long a permit is valid, ask “What about renewals?” The app uses recent turns to clarify the search question. Changing the set of documents being searched starts a fresh context for follow-ups.
 
 Click an inline citation such as **S1** to jump to its source card. Each card shows the document name, one-based PDF page, and supporting excerpt. Use **Preview PDF page** to open the page from the chat. If the retrieved passages lack the requested information, the app says so.
 
+Open a PDF in the Library to view its bookmarks or generate a summary of its opening pages. **Chat actions** contains Markdown export and conversation clearing. **Advanced settings** contains model controls.
+
 Local Ollama answers use structured output for per-claim source labels. Cloud-tagged models use plain citation tags, which the app also checks against the retrieved passages. [Ollama structured outputs](https://docs.ollama.com/capabilities/structured-outputs)
+
+## Try the demo
+
+Index the fictional [Cedar policy](examples/cedar-permit.pdf) and [Birch policy](examples/birch-permit.pdf) together.
+
+1. Ask “Compare the garden permit renewal durations in Cedar and Birch.” Open either citation to see its policy on PDF page 2.
+2. Select just Cedar. Ask “How many days is the initial garden permit valid?” Then ask “What about renewals?”
+3. Ask “What is the email address of the Cedar permit office?” The policy does not specify one.
+
+The [evaluation report](docs/evaluation.md) records the 14-question comparison of baseline retrieval and cross-encoder reranking. With local Ollama running, reproduce it using `uv run --locked python benchmark.py`.
 
 ## Configuration
 
@@ -58,7 +70,7 @@ The app binds Streamlit to `127.0.0.1` and uses a single-user local library. Upl
 
 Use text-based PDFs up to 50 MB per file. Uploading the same PDF bytes again reuses the existing library entry. Different PDFs with the same filename get separate entries, with short IDs in their labels. Corrupt, encrypted, empty, and image-only PDFs are reported individually while the rest of the batch can finish.
 
-Use **Actions → Document removal** to delete a PDF, its passages, bookmarks, and summary from the library. Its source cards in the current transcript show that the document is unavailable. Markdown export includes answer text and the cited filenames and page numbers. Use **Clear conversation** to remove the transcript from the current session.
+Use **Library → Manage library** to delete a PDF, its passages, bookmarks, and summary. Its source cards in the current transcript show that the document is unavailable. Markdown export includes answer text and the cited filenames and page numbers. Use **Clear conversation** to remove the transcript from the current session.
 
 The catalog uses a fresh layout. To bring back material indexed by an earlier prototype, re-upload the original PDFs or explicitly select saved copies from the earlier upload directory. For a full reset, stop Streamlit and remove the app data directory after backing up anything you want to retain.
 

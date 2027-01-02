@@ -37,7 +37,6 @@ class LibraryDocument:
 class IndexResult:
     document: LibraryDocument
     added: bool
-    opening_text: str = ""
 
 
 class DocumentLibrary:
@@ -114,7 +113,7 @@ class DocumentLibrary:
                     return IndexResult(self._document(existing), added=False)
                 self._finish_removal(document_id)
 
-            document, chunks, opening_text = self._read_pdf(filename, content, document_id)
+            document, chunks = self._read_pdf(filename, content, document_id)
             with self._catalog() as catalog:
                 catalog.execute(
                     """
@@ -142,7 +141,7 @@ class DocumentLibrary:
                 self._finish_removal(document_id)
                 raise LibraryError("Indexing failed. Check the local logs and try again.") from None
 
-        return IndexResult(document, added=True, opening_text=opening_text)
+        return IndexResult(document, added=True)
 
     @staticmethod
     def _read_pdf(filename: str, content: bytes, document_id: str):
@@ -171,7 +170,16 @@ class DocumentLibrary:
         chunks = RecursiveCharacterTextSplitter(chunk_size=700, chunk_overlap=150).split_documents(pages)
         outline = "\n".join(f"{'  ' * (level - 1)}- {title} (p. {page})" for level, title, page in bookmarks)
         document = LibraryDocument(document_id, filename, page_count, len(chunks), outline)
-        return document, chunks, "\n\n".join(texts[:3])[:4000].strip()
+        return document, chunks
+
+    def opening_text(self, document_id: str) -> str:
+        with self._write_lock:
+            record = self._find(document_id)
+            if record is None or record["status"] != "ready":
+                raise LibraryError("This document is no longer in the library.")
+            with pymupdf.open(self.pdf_path(document_id)) as pdf:
+                opening_pages = pdf.pages(0, min(3, pdf.page_count))
+                return "\n\n".join(page.get_text(sort=True) for page in opening_pages)[:4000].strip()
 
     def store_summary(self, document_id: str, summary: str) -> None:
         with self._write_lock, self._catalog() as catalog:
